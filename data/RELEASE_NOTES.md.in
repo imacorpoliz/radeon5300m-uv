@@ -1,0 +1,45 @@
+# MacBook Pro 16 Control Center (`radeon5300m-uv`) v@VERSION@
+
+> **⚠️ Supported Platform Only: KaiT2en (Fedora T2 Linux) + GNOME**  
+> Built exclusively for **MacBook Pro 16" (2019, `MacBookPro16,1` / A2141)** running **KaiT2en (Fedora Linux with T2 kernel)** and the **GNOME** desktop environment.  
+> Depends on `t2smc`, `t2-fancontrol`, `t2-zonepowerd`, Fedora `tuned` + `pkexec`, **GTK4 + Libadwaita**, and **GNOME Shell** (`AppIndicator` / `StatusNotifierWatcher` extension for the tray icon). Other distros and desktop environments are not supported.
+
+> **⚠️ Personal Build & Preset Disclaimer (VRM Thermal Mod + Honeywell PTM7950)**  
+> This software and all built-in GPU, CPU, and fan presets were created **exclusively for the author's personal MacBook Pro 16" (2019) unit equipped with a VRM thermal mod and Honeywell PTM7950 phase-change thermal pad on both the CPU and GPU**.  
+> **There is no warranty and no guarantee** that the software or any built-in preset will work safely or stably on other machines (stock thermal paste, unmodded VRMs, or different silicon samples). Always start with **Apply (Session)** + **15 s Safe Test** before enabling boot persistence.
+
+## Recommended Setup
+
+1. **Enable Hybrid (iGPU + dGPU) mode** in KaiT2en's `t2-hybrid-gpu-control` so the Intel UHD 630 drives the desktop while the Radeon sleeps in `D3cold`.
+2. **Stress-test before applying presets permanently:** whenever you apply GPU settings or a Master Preset, use the reminder/banner to run the built-in **Stress Test** tab (`GPU 3D Artifact Scan`, `VRAM & ALU`, `CPU`, and `Combined`) and verify zero errors on your unit.
+3. **Use an AI agent for 100% of your unit's potential:** let an AI agent drive the built-in CLI (`--inspect`, `--measure-vf`, `--stress`, `--benchmark`, `--compare`) with `sensors`/`t2smc` to tune custom presets specifically for your hardware.
+
+## `Balanced` vs `Gaming`
+
+- **`Balanced` (`50 W` GPU @ `850 mV`, `35 W / 42 W` CPU, `58 °C` fans):** higher single-chip power limits for everyday desktop and burst workloads where CPU and GPU rarely max out together.
+- **`Gaming` (`45 W` GPU @ `820 mV`, `30 W / 39 W` CPU, `54 °C` fans):** lower sustained caps + tighter GPU voltage + earlier fans so simultaneous CPU+GPU gaming loads fit inside the MacBook Pro 16"'s shared heatpipe and T2 SMC power-zone budget without triggering `800 MHz` throttling.
+
+## Highlights
+
+- **1-Click Master Presets Directly in the GUI & Tray:** apply `Quiet`, `Balanced`, `Gaming`, or `Battery` (GPU + CPU + T2 Fans + dGPU `D3cold` lock) directly from the sidebar or GNOME tray icon, with automatic AC/battery switching and live stress-test prompts on GPU changes.
+- **GPU Undervolting & V/F Curve Graph:** RAM-only PowerPlay table (`pp_table`) tuning for the **AMD Radeon Pro 5300M (Navi 14)** (`1002:7340 / 106b:0210` verified) with live 500 ms telemetry, Cairo V/F curves, `-5 mV` Auto-Tune, Clock-Drop Advisor, `15 s` Safe Test, and automatic backup of your own card's stock `pp_table`.
+- **CPU & T2 SMC Control:** Intel Core i7-9750H RAPL `PL1`/`PL2`, Turbo/HWP/EPP, `t2-zonepowerd` 2.6 GHz fix, automatic `mbp16-cpu-power.service` boot installation, editable `t2-fancontrol` fan curves, **GPU Wake Fan Pre-Ramp** user service, and one-click UPower 80% battery charge limit.
+- **Experimental Add-ons (`extras/`):** optional GameMode 3D profile + ASPM helper (`extras/gamemode/`), T2 SMC MangoHud overlay & tray (`extras/mangohud/`), Thunderbolt 3 xHCI / Apple NVMe udev rules (`extras/udev/`), and Closed-Lid Quiet ~2.0 GHz daemon (`extras/lid-quiet/`) — not installed automatically; see `extras/README.md`.
+- **Clean Install & Return-to-Stock Uninstaller:** `install.sh` + `uninstall.sh --restore-stock` (reverts GPU `pp_table`, dGPU lock, CPU RAPL/service, T2 fan config `.bak`, polkit rules, and udev rules back to factory KaiT2en stock).
+
+## Quick Install & Stock Uninstall
+
+```bash
+tar -xzf radeon5300m-uv-v@VERSION@-linux-x86_64.tar.gz
+cd radeon5300m-uv-v@VERSION@
+./install.sh
+
+# Later, uninstall and restore everything back to factory KaiT2en stock:
+./uninstall.sh --restore-stock
+```
+
+## Checksums (`SHA256SUMS.txt`)
+
+```text
+@CHECKSUMS@
+```

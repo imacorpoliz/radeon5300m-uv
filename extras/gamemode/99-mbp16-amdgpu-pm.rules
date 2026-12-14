@@ -1,0 +1,1 @@
+ACTION=="add|change", SUBSYSTEM=="pci", KERNEL=="0000:03:00.0", RUN+="/bin/sh -c 'chgrp gamemode /sys/bus/pci/devices/0000:03:00.0/power_dpm_force_performance_level /sys/bus/pci/devices/0000:03:00.0/pp_power_profile_mode && chmod 0664 /sys/bus/pci/devices/0000:03:00.0/power_dpm_force_performance_level /sys/bus/pci/devices/0000:03:00.0/pp_power_profile_mode'"

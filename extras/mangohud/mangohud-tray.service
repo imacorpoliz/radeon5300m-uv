@@ -1,0 +1,12 @@
+[Unit]
+Description=MangoHud System Tray Toggle (AppIndicator)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/bin/mangohud-tray
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

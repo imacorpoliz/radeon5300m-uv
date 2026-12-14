@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONF_FILE="/etc/mbp16-cpu-power.conf"
+PSTATE_DIR="/sys/devices/system/cpu/intel_pstate"
+CPUFREQ_DIR="/sys/devices/system/cpu/cpufreq"
+RAPL_DIR="/sys/class/powercap/intel-rapl:0"
+
+PL1_W=35
+PL2_W=42
+NO_TURBO=0
+HWP_DYNAMIC_BOOST=1
+MAX_PERF_PCT=100
+MIN_PERF_PCT=17
+GOVERNOR="powersave"
+EPP="balance_performance"
+TUNED_PROFILE="balanced"
+
+if [[ -r "${CONF_FILE}" ]]; then
+    # shellcheck source=/dev/null
+    source "${CONF_FILE}"
+fi
+
+if [[ -n "${TUNED_PROFILE:-}" ]] && command -v tuned-adm >/dev/null 2>&1; then
+    active_profile="$(cat /etc/tuned/active_profile 2>/dev/null || true)"
+    if [[ "${active_profile}" != "${TUNED_PROFILE}" ]]; then
+        tuned-adm profile "${TUNED_PROFILE}" || true
+    fi
+fi
+
+if [[ -w "${PSTATE_DIR}/no_turbo" ]]; then
+    printf '%s\n' "${NO_TURBO}" > "${PSTATE_DIR}/no_turbo"
+fi
+
+if [[ -w "${PSTATE_DIR}/hwp_dynamic_boost" ]]; then
+    printf '%s\n' "${HWP_DYNAMIC_BOOST}" > "${PSTATE_DIR}/hwp_dynamic_boost"
+fi
+
+if [[ -w "${PSTATE_DIR}/max_perf_pct" ]]; then
+    printf '%s\n' "${MAX_PERF_PCT}" > "${PSTATE_DIR}/max_perf_pct"
+fi
+
+if [[ -w "${PSTATE_DIR}/min_perf_pct" ]]; then
+    printf '%s\n' "${MIN_PERF_PCT}" > "${PSTATE_DIR}/min_perf_pct"
+fi
+
+for policy in "${CPUFREQ_DIR}"/policy*; do
+    [[ -d "${policy}" ]] || continue
+    if [[ -w "${policy}/scaling_governor" ]]; then
+        printf '%s\n' "${GOVERNOR}" > "${policy}/scaling_governor"
+    fi
+    if [[ -w "${policy}/energy_performance_preference" ]]; then
+        if [[ "${GOVERNOR}" != "performance" || "${EPP}" == "performance" ]]; then
+            printf '%s\n' "${EPP}" > "${policy}/energy_performance_preference" || true
+        fi
+    fi
+    if [[ -r "${policy}/cpuinfo_max_freq" && -w "${policy}/scaling_max_freq" ]]; then
+        max_khz="$(< "${policy}/cpuinfo_max_freq")"
+        printf '%s\n' "${max_khz}" > "${policy}/scaling_max_freq"
+    fi
+done
+
+if [[ -d "${RAPL_DIR}" ]]; then
+    printf '%s\n' "$(( PL1_W * 1000000 ))" > "${RAPL_DIR}/constraint_0_power_limit_uw"
+    if [[ -w "${RAPL_DIR}/constraint_0_time_window_us" ]]; then
+        printf '28000000\n' > "${RAPL_DIR}/constraint_0_time_window_us"
+    fi
+    printf '%s\n' "$(( PL2_W * 1000000 ))" > "${RAPL_DIR}/constraint_1_power_limit_uw"
+    if [[ -w "${RAPL_DIR}/enabled" ]]; then
+        printf '1\n' > "${RAPL_DIR}/enabled"
+    fi
+fi
+
+# t2-zonepowerd caches cpuinfo_max_freq once at startup; if it booted while capped
+# at 2.6 GHz (smc_cpu_floor starts with "0 "), restart it now so it rediscovers 4.5 GHz.
+if [[ "${NO_TURBO}" == "0" ]] && systemctl is-active --quiet t2-zonepowerd.service; then
+    need_restart=0
+    for f in /sys/class/hwmon/hwmon*/smc_cpu_floor; do
+        [[ -r "${f}" ]] || continue
+        floor="$(< "${f}")"
+        if [[ "${floor}" == 0\ * ]]; then
+            need_restart=1
+        fi
+    done
+    if [[ "${need_restart}" == "0" ]]; then
+        sleep 0.35
+        s_max="$(< "${CPUFREQ_DIR}/policy0/scaling_max_freq")"
+        c_max="$(< "${CPUFREQ_DIR}/policy0/cpuinfo_max_freq")"
+        plimit_raw="$(cat /sys/class/hwmon/hwmon*/smc_plimit_raw 2>/dev/null | head -n 1 || true)"
+        if [[ "${plimit_raw}" == 00000000* ]] && (( s_max < c_max )); then
+            need_restart=1
+        fi
+    fi
+    if [[ "${need_restart}" == "1" ]]; then
+        systemctl restart t2-zonepowerd.service || true
+    fi
+fi

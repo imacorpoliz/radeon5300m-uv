@@ -1,0 +1,2 @@
+# Prevent Intel JHL7540 Titan Ridge Thunderbolt 3 xHCI controllers from failing runtime resume
+ACTION=="add|change", SUBSYSTEM=="pci", ATTR{vendor}=="0x8086", ATTR{device}=="0x15ec", ATTR{power/control}="on"

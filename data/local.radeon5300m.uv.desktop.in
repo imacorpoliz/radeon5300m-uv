@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MacBook Pro 16 Control Center
+Comment=Tune GPU undervolt, CPU power limits, T2 fan curve, battery health, and gaming telemetry (KaiT2en + GNOME)
+Exec=@EXEC@
+Icon=preferences-system-power
+Terminal=false
+Categories=System;Settings;HardwareSettings;
+Keywords=GPU;CPU;Fan;Battery;AMD;Radeon;Undervolt;5300M;T2;KaiT2en;
+StartupNotify=true
+StartupWMClass=local.radeon5300m.uv

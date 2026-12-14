@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -u
+
+find_t2smc_hwmon() {
+    local h name
+    for h in /sys/class/hwmon/hwmon*; do
+        [[ -r "$h/name" ]] || continue
+        read -r name <"$h/name" || continue
+        if [[ "$name" == "t2smc" ]]; then
+            printf '%s\n' "$h"
+            return 0
+        fi
+    done
+    return 1
+}
+
+read_by_label() {
+    local hwmon="$1"
+    local pattern="$2"
+    local target_label="$3"
+    local lbl_file label val_file val
+    for lbl_file in "$hwmon"/${pattern}_label; do
+        [[ -r "$lbl_file" ]] || continue
+        read -r label <"$lbl_file" || continue
+        if [[ "$label" == "$target_label" ]]; then
+            val_file="${lbl_file%_label}_input"
+            if [[ -r "$val_file" ]]; then
+                read -r val <"$val_file" || return 1
+                printf '%s\n' "$val"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+format_uw_watts() {
+    local uw="$1"
+    if [[ "$uw" =~ ^-?[0-9]+$ ]]; then
+        local sign=""
+        if (( uw < 0 )); then
+            sign="-"
+            uw=$(( -uw ))
+        fi
+        local tenths=$(( (uw + 50000) / 100000 ))
+        printf '%s%d.%dW\n' "$sign" $(( tenths / 10 )) $(( tenths % 10 ))
+    else
+        printf 'N/A\n'
+    fi
+}
+
+main() {
+    local cmd="${1:-}"
+    local hwmon
+    hwmon="$(find_t2smc_hwmon)" || { printf 'N/A\n'; exit 0; }
+
+    case "$cmd" in
+        cpu_vcore)
+            local mv
+            if mv="$(read_by_label "$hwmon" "in*" "VCAC")" && [[ "$mv" =~ ^[0-9]+$ ]]; then
+                printf '%d.%03dV (%dmV)\n' $(( mv / 1000 )) $(( mv % 1000 )) "$mv"
+            else
+                printf 'N/A\n'
+            fi
+            ;;
+        cpu_tdp)
+            local uw
+            if uw="$(read_by_label "$hwmon" "power*" "PCPT")" || uw="$(read_by_label "$hwmon" "power*" "PC0R")"; then
+                format_uw_watts "$uw"
+            else
+                printf 'N/A\n'
+            fi
+            ;;
+        sys_pwr)
+            local uw
+            if uw="$(read_by_label "$hwmon" "power*" "PSTR")"; then
+                format_uw_watts "$uw"
+            else
+                printf 'N/A\n'
+            fi
+            ;;
+        fans)
+            local f1="?" f2="?"
+            [[ -r "$hwmon/fan1_input" ]] && read -r f1 <"$hwmon/fan1_input" || true
+            [[ -r "$hwmon/fan2_input" ]] && read -r f2 <"$hwmon/fan2_input" || true
+            if [[ "$f1" == "?" && "$f2" == "?" ]]; then
+                printf 'N/A\n'
+            else
+                printf '%s / %s RPM\n' "$f1" "$f2"
+            fi
+            ;;
+        *)
+            printf 'Usage: %s {cpu_vcore|cpu_tdp|sys_pwr|fans}\n' "$0" >&2
+            exit 2
+            ;;
+    esac
+}
+
+main "$@"

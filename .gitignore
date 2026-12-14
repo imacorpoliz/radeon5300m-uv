@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.before-*
+dist/
+radeon5300m_uv/native/gpu_stress
+*.egg-info/

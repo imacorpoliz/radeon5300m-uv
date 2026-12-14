@@ -1,0 +1,10 @@
+[Unit]
+Description=MacBookPro16,1 CPU Turbo Boost uncapping and Intel RAPL PL1=35W/PL2=42W
+After=multi-user.target tuned.service suspend.target hibernate.target hybrid-sleep.target systemd-suspend.service systemd-hibernate.service systemd-hybrid-sleep.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mbp16-cpu-power
+
+[Install]
+WantedBy=multi-user.target suspend.target hibernate.target hybrid-sleep.target

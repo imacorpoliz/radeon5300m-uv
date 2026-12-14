@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Event-driven closed-lid quiet (~2.0 GHz) background daemon for MacBookPro16,1."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+CONF_PATH = Path("/etc/mbp16-lid-mode.conf")
+PSTATE_DIR = Path("/sys/devices/system/cpu/intel_pstate")
+CPUFREQ_DIR = Path("/sys/devices/system/cpu/cpufreq")
+RAPL_DIR = Path("/sys/class/powercap/intel-rapl:0")
+DGPU_PCI_DIR = Path("/sys/bus/pci/devices/0000:03:00.0")
+RESTORE_BIN = Path("/usr/local/sbin/mbp16-cpu-power")
+
+DEFAULT_CFG = {
+    "MODE": "quiet",
+    "QUIET_MAX_PERF_PCT": 44,
+    "QUIET_PL1_W": 15,
+    "QUIET_PL2_W": 18,
+    "BATTERY_MAX_TEMP_C": 80,
+    "BATTERY_MIN_PCT": 15,
+}
+
+
+def load_config() -> dict[str, object]:
+    cfg: dict[str, object] = dict(DEFAULT_CFG)
+    if not CONF_PATH.is_file():
+        return cfg
+    try:
+        for raw in CONF_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            key = k.strip().upper()
+            val = v.strip().strip('"').strip("'")
+            if key == "MODE":
+                cfg["MODE"] = val.lower() if val.lower() in ("quiet", "suspend") else "quiet"
+            elif key in ("QUIET_MAX_PERF_PCT", "QUIET_PL1_W", "QUIET_PL2_W", "BATTERY_MAX_TEMP_C", "BATTERY_MIN_PCT"):
+                try:
+                    cfg[key] = int(val)
+                except ValueError:
+                    pass
+    except OSError as exc:
+        print(f"mbp16-lid-quietd: failed reading config: {exc}", file=sys.stderr, flush=True)
+    return cfg
+
+
+def _write_sysfs(path: Path, value: str) -> None:
+    try:
+        path.write_text(f"{value}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def is_lid_closed() -> bool:
+    lid_primary = Path("/proc/acpi/button/lid/LID0/state")
+    candidates = [lid_primary] if lid_primary.exists() else sorted(Path("/proc/acpi/button/lid").glob("*/state"))
+    for p in candidates:
+        try:
+            if "closed" in p.read_text(encoding="utf-8", errors="replace").lower():
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def has_active_external_display() -> bool:
+    drm_root = Path("/sys/class/drm")
+    for pattern in ("card*-DP-*/status", "card*-HDMI-*/status"):
+        for status_path in sorted(drm_root.glob(pattern)):
+            try:
+                if status_path.read_text(encoding="utf-8", errors="replace").strip() != "connected":
+                    continue
+                enabled_path = status_path.parent / "enabled"
+                if enabled_path.exists():
+                    if enabled_path.read_text(encoding="utf-8", errors="replace").strip() == "disabled":
+                        continue
+                return True
+            except OSError:
+                continue
+    return False
+
+
+def apply_quiet_caps(cfg: dict[str, object]) -> None:
+    max_perf = max(18, min(100, int(cfg["QUIET_MAX_PERF_PCT"])))
+    pl1_w = max(8, min(45, int(cfg["QUIET_PL1_W"])))
+    pl2_w = max(pl1_w, min(55, int(cfg["QUIET_PL2_W"])))
+
+    _write_sysfs(PSTATE_DIR / "no_turbo", "0")
+    _write_sysfs(PSTATE_DIR / "hwp_dynamic_boost", "0")
+    _write_sysfs(PSTATE_DIR / "min_perf_pct", "17")
+    _write_sysfs(PSTATE_DIR / "max_perf_pct", str(max_perf))
+
+    for policy in sorted(CPUFREQ_DIR.glob("policy*")):
+        epp = policy / "energy_performance_preference"
+        if epp.exists():
+            _write_sysfs(epp, "power")
+
+    if RAPL_DIR.is_dir():
+        _write_sysfs(RAPL_DIR / "constraint_0_power_limit_uw", str(pl1_w * 1_000_000))
+        _write_sysfs(RAPL_DIR / "constraint_1_power_limit_uw", str(pl2_w * 1_000_000))
+
+    if DGPU_PCI_DIR.is_dir():
+        ctrl = DGPU_PCI_DIR / "power" / "control"
+        rstat = DGPU_PCI_DIR / "power" / "runtime_status"
+        busy = DGPU_PCI_DIR / "gpu_busy_percent"
+        dpm = DGPU_PCI_DIR / "power_dpm_force_performance_level"
+        try:
+            if ctrl.exists() and ctrl.read_text(encoding="utf-8").strip() != "auto":
+                _write_sysfs(ctrl, "auto")
+        except OSError:
+            pass
+        try:
+            # Check runtime_status without opening DRM device nodes so a sleeping GPU stays asleep.
+            if rstat.exists() and rstat.read_text(encoding="utf-8").strip() == "active":
+                gpu_busy = int(busy.read_text(encoding="utf-8").strip()) if busy.exists() else 100
+                if gpu_busy < 5 and dpm.exists() and dpm.read_text(encoding="utf-8").strip() != "auto":
+                    _write_sysfs(dpm, "auto")
+        except (OSError, ValueError):
+            pass
+
+
+def restore_normal_caps() -> None:
+    if RESTORE_BIN.exists():
+        subprocess.run([str(RESTORE_BIN)], check=False, timeout=10)
+
+
+def read_on_battery() -> bool:
+    for p in sorted(Path("/sys/class/power_supply").glob("*")):
+        try:
+            if (p / "type").read_text(encoding="utf-8").strip() == "Mains":
+                return (p / "online").read_text(encoding="utf-8").strip() == "0"
+        except OSError:
+            continue
+    return False
+
+
+def read_max_cpu_temp_c() -> float | None:
+    temps: list[float] = []
+    for hw in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
+        try:
+            if (hw / "name").read_text(encoding="utf-8").strip() != "coretemp":
+                continue
+        except OSError:
+            continue
+        for tin in hw.glob("temp*_input"):
+            try:
+                temps.append(int(tin.read_text(encoding="utf-8").strip()) / 1000.0)
+            except (OSError, ValueError):
+                pass
+    return max(temps) if temps else None
+
+
+def read_battery_pct() -> int | None:
+    bat = Path("/sys/class/power_supply/BAT0/capacity")
+    if not bat.exists():
+        cands = sorted(Path("/sys/class/power_supply").glob("BAT*/capacity"))
+        bat = cands[0] if cands else bat
+    try:
+        return int(bat.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+class LidQuietDaemon:
+    def __init__(self) -> None:
+        from gi.repository import Gio, GLib
+
+        self.GLib = GLib
+        self.Gio = Gio
+        self.loop = GLib.MainLoop()
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.cfg = load_config()
+        self.inhibitor_fd: int | None = None
+        self.quiet_active = False
+        self.guard_timer_id: int | None = None
+
+        self._sync_inhibitor()
+
+        self.bus.signal_subscribe(
+            None,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            "/org/freedesktop/UPower",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_upower_props,
+        )
+        self.bus.signal_subscribe(
+            None,
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            "/org/freedesktop/login1",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_prepare_for_sleep,
+        )
+
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGHUP, self._on_sighup)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_stop_signal)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_stop_signal)
+
+        self.evaluate_state()
+
+    def _acquire_inhibitor(self) -> None:
+        if self.inhibitor_fd is not None:
+            return
+        try:
+            res, fd_list = self.bus.call_with_unix_fd_list_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "Inhibit",
+                self.GLib.Variant(
+                    "(ssss)",
+                    (
+                        "handle-lid-switch",
+                        "mbp16-lid-quiet",
+                        "Quiet ~2.0 GHz background mode while lid is closed",
+                        "block",
+                    ),
+                ),
+                self.GLib.VariantType("(h)"),
+                self.Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+                None,
+            )
+            idx = res.unpack()[0]
+            self.inhibitor_fd = fd_list.get(idx)
+        except Exception as exc:
+            print(f"mbp16-lid-quietd: failed acquiring lid inhibitor: {exc}", file=sys.stderr, flush=True)
+
+    def _release_inhibitor(self) -> None:
+        if self.inhibitor_fd is not None:
+            try:
+                os.close(self.inhibitor_fd)
+            except OSError:
+                pass
+            self.inhibitor_fd = None
+
+    def _sync_inhibitor(self) -> None:
+        if self.cfg["MODE"] == "quiet":
+            self._acquire_inhibitor()
+        else:
+            self._release_inhibitor()
+
+    def _stop_guard_timer(self) -> None:
+        if self.guard_timer_id is not None:
+            self.GLib.source_remove(self.guard_timer_id)
+            self.guard_timer_id = None
+
+    def _enter_quiet(self) -> None:
+        apply_quiet_caps(self.cfg)
+        if not self.quiet_active:
+            self.quiet_active = True
+            print(
+                f"mbp16-lid-quietd: lid closed, quiet mode ON (max_perf_pct={self.cfg['QUIET_MAX_PERF_PCT']}%, "
+                f"PL1={self.cfg['QUIET_PL1_W']}W/PL2={self.cfg['QUIET_PL2_W']}W)",
+                flush=True,
+            )
+        if self.guard_timer_id is None:
+            self.guard_timer_id = self.GLib.timeout_add_seconds(15, self._on_guard_tick)
+
+    def _exit_quiet(self) -> None:
+        self._stop_guard_timer()
+        if self.quiet_active:
+            self.quiet_active = False
+            restore_normal_caps()
+            print("mbp16-lid-quietd: quiet mode OFF, normal CPU limits restored", flush=True)
+
+    def evaluate_state(self) -> None:
+        if self.cfg["MODE"] != "quiet":
+            self._exit_quiet()
+            return
+        if is_lid_closed() and not has_active_external_display():
+            self._enter_quiet()
+        else:
+            self._exit_quiet()
+
+    def _trigger_safety_suspend(self, reason: str) -> None:
+        print(f"mbp16-lid-quietd: {reason}; releasing lock and suspending", file=sys.stderr, flush=True)
+        self._release_inhibitor()
+        self._exit_quiet()
+        try:
+            self.bus.call_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "Suspend",
+                self.GLib.Variant("(b)", (True,)),
+                None,
+                self.Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+            )
+        except Exception as exc:
+            print(f"mbp16-lid-quietd: Suspend call failed: {exc}", file=sys.stderr, flush=True)
+
+    def _on_guard_tick(self) -> bool:
+        if self.cfg["MODE"] != "quiet" or not is_lid_closed() or has_active_external_display():
+            self._exit_quiet()
+            return False
+
+        # Re-assert RAPL/pstate lightly in case resume or another hook touched it
+        apply_quiet_caps(self.cfg)
+
+        if read_on_battery():
+            temp = read_max_cpu_temp_c()
+            pct = read_battery_pct()
+            max_temp = int(self.cfg["BATTERY_MAX_TEMP_C"])
+            min_pct = int(self.cfg["BATTERY_MIN_PCT"])
+            if temp is not None and temp >= max_temp:
+                self._trigger_safety_suspend(f"battery thermal guard triggered ({temp:.1f}C >= {max_temp}C)")
+                return False
+            if pct is not None and pct <= min_pct:
+                self._trigger_safety_suspend(f"low battery guard triggered ({pct}% <= {min_pct}%)")
+                return False
+        return True
+
+    def _on_upower_props(self, *_args: object) -> None:
+        self.evaluate_state()
+
+    def _on_prepare_for_sleep(self, _conn: object, _sender: object, _path: object, _iface: object, _sig: object, params: object) -> None:
+        starting = bool(params.unpack()[0])
+        if not starting:
+            self._sync_inhibitor()
+            self.evaluate_state()
+
+    def _on_sighup(self) -> bool:
+        self.cfg = load_config()
+        self._sync_inhibitor()
+        self.evaluate_state()
+        return True
+
+    def _on_stop_signal(self) -> bool:
+        self._exit_quiet()
+        self._release_inhibitor()
+        self.loop.quit()
+        return False
+
+    def run(self) -> int:
+        try:
+            self.loop.run()
+        finally:
+            self._exit_quiet()
+            self._release_inhibitor()
+        return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="MacBookPro16,1 closed-lid quiet mode daemon")
+    parser.add_argument("--apply-once", action="store_true", help="Apply quiet CPU/dGPU caps once and exit")
+    parser.add_argument("--restore-once", action="store_true", help="Restore normal CPU limits once and exit")
+    args = parser.parse_args()
+
+    if args.apply_once:
+        apply_quiet_caps(load_config())
+        return 0
+    if args.restore_once:
+        restore_normal_caps()
+        return 0
+
+    return LidQuietDaemon().run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

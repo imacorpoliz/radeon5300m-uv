@@ -1,0 +1,964 @@
+#!/usr/bin/env python3
+"""GNOME AppIndicator tray toggle & live config controller for MangoHud."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+CONF_PATH = Path.home() / ".config" / "MangoHud" / "MangoHud.conf"
+DENY_LIST_PATH = Path.home() / ".config" / "MangoHud" / "apps_deny.list"
+CONTROL_CENTER_BIN = Path.home() / ".local" / "bin" / "radeon5300m-uv"
+CORE_BLACKLIST = ("gnome-shell", "Xwayland", "mutter", "gjs")
+IMMUTABLE_SYSTEM_APPS = frozenset({
+    "gnome-shell", "xwayland", "mutter", "mutter-x11-frames", "gjs", "gjs-console",
+    "ibus-x11", "ibus-daemon", "kait2en-touchbar", "xremap", "systemd",
+    "dbus-broker", "dbus-daemon", "pipewire", "wireplumber",
+    "xdg-desktop-portal", "xdg-desktop-portal-gnome", "xdg-desktop-portal-gtk",
+    "gnome-session-binary", "at-spi-bus-launcher", "at-spi2-registryd",
+    "bash", "sh", "zsh", "dash", "sudo", "pkexec", "polkitd", "sshd",
+    "timeout", "head", "tail", "grep", "sed", "awk", "cat", "env",
+    "mangohud-tray", "mbp16-clipboard-daemon", "mbp16-clipboard-ui",
+    "language_server", "gsd-media-keys", "gsd-xsettings", "gsd-power", "gsd-color",
+})
+POSITIONS = (
+    ("top-left", "Top Left"),
+    ("top-right", "Top Right"),
+    ("bottom-left", "Bottom Left"),
+    ("bottom-right", "Bottom Right"),
+)
+MIN_FONT_SIZE = 12
+MAX_FONT_SIZE = 44
+DEFAULT_FONT_SIZE = 20
+FONT_STEP = 2
+SIZE_PRESETS = (
+    (14, "Tiny (14 pt)"),
+    (16, "Compact (16 pt)"),
+    (20, "Normal (20 pt)"),
+    (24, "Large (24 pt)"),
+    (28, "XL (28 pt)"),
+    (34, "Huge (34 pt)"),
+)
+ICON_ON = "io.github.flightlessmango.mangohud"
+ICON_OFF = "view-conceal-symbolic"
+
+
+def _strip_comment(line: str) -> str:
+    return line.split("#", 1)[0].split(";", 1)[0].strip()
+
+
+def is_hud_enabled(conf_path: Path = CONF_PATH) -> bool:
+    if not conf_path.exists():
+        return True
+    try:
+        lines = conf_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return True
+    enabled = True
+    for raw in lines:
+        clean = _strip_comment(raw)
+        if not clean:
+            continue
+        lower = clean.lower().replace(" ", "")
+        if lower in ("no_display", "no_display=1", "no_display=true"):
+            enabled = False
+        elif lower in ("no_display=0", "no_display=false"):
+            enabled = True
+    return enabled
+
+
+def get_hud_position(conf_path: Path = CONF_PATH) -> str:
+    if not conf_path.exists():
+        return "top-left"
+    try:
+        lines = conf_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return "top-left"
+    pos = "top-left"
+    for raw in lines:
+        clean = _strip_comment(raw)
+        if clean.lower().startswith("position="):
+            pos = clean.split("=", 1)[1].strip()
+    return pos
+
+
+def _write_inplace(conf_path: Path, text: str) -> None:
+    """Write text in-place preserving inode so MangoHud's inotify watcher fires."""
+    conf_path.parent.mkdir(parents=True, exist_ok=True)
+    if conf_path.exists():
+        with open(conf_path, "r+", encoding="utf-8") as fh:
+            fh.seek(0)
+            fh.write(text)
+            fh.truncate()
+            fh.flush()
+            os.fsync(fh.fileno())
+    else:
+        conf_path.write_text(text, encoding="utf-8")
+
+
+def broadcast_mangohud_sockets(cmd: str) -> int:
+    """Send live control command to any running MangoHud abstract Unix sockets."""
+    sent = 0
+    seen: set[str] = set()
+    try:
+        unix_lines = Path("/proc/net/unix").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 0
+    payload = cmd.encode("utf-8")
+    for line in unix_lines[1:]:
+        parts = line.split()
+        if not parts:
+            continue
+        sock_name = parts[-1]
+        if not sock_name.startswith("@mangohud-"):
+            continue
+        abstract = sock_name[1:]
+        if abstract in seen:
+            continue
+        seen.add(abstract)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.15)
+                s.connect("\x00" + abstract)
+                s.sendall(payload)
+                sent += 1
+        except OSError:
+            pass
+    return sent
+
+
+def set_hud_enabled(enabled: bool, conf_path: Path = CONF_PATH) -> bool:
+    text = conf_path.read_text(encoding="utf-8", errors="replace") if conf_path.exists() else ""
+    lines = text.splitlines()
+    filtered: list[str] = []
+    for raw in lines:
+        clean = _strip_comment(raw).lower().replace(" ", "")
+        if clean.startswith("no_display"):
+            continue
+        filtered.append(raw)
+
+    if not enabled:
+        insert_idx = None
+        for idx, raw in enumerate(filtered):
+            if _strip_comment(raw).lower().startswith("legacy_layout="):
+                insert_idx = idx + 1
+                break
+        if insert_idx is not None:
+            filtered.insert(insert_idx, "no_display")
+        else:
+            filtered.insert(0, "no_display")
+
+    new_text = "\n".join(filtered).rstrip("\n") + "\n"
+    _write_inplace(conf_path, new_text)
+    broadcast_mangohud_sockets(":no_display=0;" if enabled else ":no_display=1;")
+    return enabled
+
+
+def set_hud_position(pos: str, conf_path: Path = CONF_PATH) -> None:
+    text = conf_path.read_text(encoding="utf-8", errors="replace") if conf_path.exists() else ""
+    lines = text.splitlines()
+    replaced = False
+    for idx, raw in enumerate(lines):
+        if _strip_comment(raw).lower().startswith("position="):
+            lines[idx] = f"position={pos}"
+            replaced = True
+    if not replaced:
+        lines.append(f"position={pos}")
+    _write_inplace(conf_path, "\n".join(lines).rstrip("\n") + "\n")
+    broadcast_mangohud_sockets(":reload_cfg;")
+
+
+def get_hud_font_size(conf_path: Path = CONF_PATH) -> int:
+    if not conf_path.exists():
+        return DEFAULT_FONT_SIZE
+    try:
+        lines = conf_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return DEFAULT_FONT_SIZE
+    size = DEFAULT_FONT_SIZE
+    for raw in lines:
+        clean = _strip_comment(raw).lower().replace(" ", "")
+        if clean.startswith("font_size="):
+            try:
+                val = int(round(float(clean.split("=", 1)[1])))
+                size = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, val))
+            except ValueError:
+                pass
+    return size
+
+
+def set_hud_font_size(size: int, conf_path: Path = CONF_PATH) -> int:
+    clamped = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, int(size)))
+    text = conf_path.read_text(encoding="utf-8", errors="replace") if conf_path.exists() else ""
+    lines = text.splitlines()
+    replaced = False
+    for idx, raw in enumerate(lines):
+        if _strip_comment(raw).lower().replace(" ", "").startswith("font_size="):
+            lines[idx] = f"font_size={clamped}"
+            replaced = True
+    if not replaced:
+        insert_idx = None
+        for idx, raw in enumerate(lines):
+            if _strip_comment(raw).lower().replace(" ", "").startswith("position="):
+                insert_idx = idx + 1
+                break
+        if insert_idx is not None:
+            lines.insert(insert_idx, f"font_size={clamped}")
+        else:
+            lines.append(f"font_size={clamped}")
+    _write_inplace(conf_path, "\n".join(lines).rstrip("\n") + "\n")
+    broadcast_mangohud_sockets(":reload_cfg;")
+    return clamped
+
+
+def step_hud_font_size(delta: int, conf_path: Path = CONF_PATH) -> int:
+    return set_hud_font_size(get_hud_font_size(conf_path) + int(delta), conf_path)
+
+
+def is_hud_compact(conf_path: Path = CONF_PATH) -> bool:
+    if not conf_path.exists():
+        return False
+    try:
+        lines = conf_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    compact = False
+    for raw in lines:
+        clean = _strip_comment(raw).lower().replace(" ", "")
+        if clean in ("hud_compact", "hud_compact=1", "hud_compact=true"):
+            compact = True
+        elif clean in ("hud_compact=0", "hud_compact=false"):
+            compact = False
+    return compact
+
+
+def set_hud_compact(compact: bool, conf_path: Path = CONF_PATH) -> bool:
+    text = conf_path.read_text(encoding="utf-8", errors="replace") if conf_path.exists() else ""
+    lines = text.splitlines()
+    filtered = [
+        raw
+        for raw in lines
+        if not _strip_comment(raw).lower().replace(" ", "").startswith("hud_compact")
+    ]
+    if compact:
+        insert_idx = None
+        for idx, raw in enumerate(filtered):
+            if _strip_comment(raw).lower().replace(" ", "").startswith("font_size="):
+                insert_idx = idx + 1
+                break
+        if insert_idx is not None:
+            filtered.insert(insert_idx, "hud_compact")
+        else:
+            filtered.append("hud_compact")
+    _write_inplace(conf_path, "\n".join(filtered).rstrip("\n") + "\n")
+    broadcast_mangohud_sockets(":reload_cfg;")
+    return bool(compact)
+
+
+def _is_immutable_app(name: str) -> bool:
+    low = name.lower()
+    return (
+        low in IMMUTABLE_SYSTEM_APPS
+        or low.startswith("gsd-")
+        or low.startswith("gnome-shell")
+        or low.startswith("xdg-desktop-portal")
+        or low.startswith("webkit")
+    )
+
+
+def load_denied_apps(deny_path: Path = DENY_LIST_PATH) -> list[str]:
+    if not deny_path.exists():
+        return []
+    try:
+        raw_lines = deny_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    apps: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_lines:
+        clean = raw.split("#", 1)[0].strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        if low not in seen:
+            seen.add(low)
+            apps.append(clean)
+    return apps
+
+
+def save_denied_apps(
+    apps: list[str],
+    deny_path: Path = DENY_LIST_PATH,
+    conf_path: Path = CONF_PATH,
+) -> list[str]:
+    clean_apps: list[str] = []
+    seen: set[str] = set()
+    for item in apps:
+        name = item.strip()
+        if not name:
+            continue
+        low = name.lower()
+        if low not in seen:
+            seen.add(low)
+            clean_apps.append(name)
+
+    deny_path.parent.mkdir(parents=True, exist_ok=True)
+    header = [
+        "# Apps where MangoHud (OpenGL & Vulkan) is disabled.",
+        "# Managed by mangohud-tray; lines here stay in sync with MangoHud.conf blacklist.",
+    ]
+    deny_path.write_text("\n".join(header + clean_apps) + "\n", encoding="utf-8")
+
+    # Sync MangoHud.conf blacklist= in-place (preserves inode)
+    bl_entries: list[str] = []
+    bl_seen: set[str] = set()
+    for item in (*CORE_BLACKLIST, *clean_apps):
+        low = item.lower()
+        if low not in bl_seen:
+            bl_seen.add(low)
+            bl_entries.append(item)
+    bl_line = f"blacklist={','.join(bl_entries)}"
+
+    text = conf_path.read_text(encoding="utf-8", errors="replace") if conf_path.exists() else ""
+    lines = text.splitlines()
+    replaced = False
+    for idx, raw in enumerate(lines):
+        if _strip_comment(raw).lower().replace(" ", "").startswith("blacklist="):
+            lines[idx] = bl_line
+            replaced = True
+    if not replaced:
+        insert_idx = None
+        for idx, raw in enumerate(lines):
+            if _strip_comment(raw).lower().replace(" ", "").startswith("control="):
+                insert_idx = idx + 1
+                break
+        if insert_idx is not None:
+            lines.insert(insert_idx, bl_line)
+        else:
+            lines.append(bl_line)
+    _write_inplace(conf_path, "\n".join(lines).rstrip("\n") + "\n")
+    broadcast_mangohud_sockets(":reload_cfg;")
+    return clean_apps
+
+
+def _resolve_proc_app_name(pid: int) -> str | None:
+    pdir = Path(f"/proc/{pid}")
+    exe_name = ""
+    try:
+        exe_name = os.path.basename(os.readlink(pdir / "exe"))
+    except OSError:
+        pass
+
+    try:
+        raw_cmd = (pdir / "cmdline").read_bytes()
+        args = [a.decode("utf-8", errors="replace") for a in raw_cmd.split(b"\x00") if a]
+        for a in args:
+            b = a.replace("\\", "/").rsplit("/", 1)[-1]
+            if b.lower().endswith(".exe"):
+                return b
+        if exe_name.startswith("python") and len(args) >= 2:
+            script = os.path.basename(args[1])
+            if _is_immutable_app(script):
+                return script
+    except OSError:
+        pass
+
+    if exe_name:
+        return exe_name
+    try:
+        return (pdir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def _read_mangohud_pid_sockets() -> dict[int, list[str]]:
+    result: dict[int, list[str]] = {}
+    try:
+        unix_lines = Path("/proc/net/unix").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return result
+    for line in unix_lines[1:]:
+        parts = line.split()
+        if not parts:
+            continue
+        sock_name = parts[-1]
+        if not sock_name.startswith("@mangohud-"):
+            continue
+        abstract = sock_name[1:]
+        try:
+            pid = int(abstract.split("-", 1)[1])
+        except ValueError:
+            continue
+        result.setdefault(pid, [])
+        if abstract not in result[pid]:
+            result[pid].append(abstract)
+    return result
+
+
+def discover_running_gpu_apps() -> dict[str, dict[str, object]]:
+    """Return active GPU/MangoHud apps keyed cleanly for display in the tray."""
+    sock_map = _read_mangohud_pid_sockets()
+    my_uid = os.getuid()
+    apps: dict[str, dict[str, object]] = {}
+    by_lower: dict[str, str] = {}
+    confirmed_low: set[str] = set()
+
+    def _add_app(pid: int, name: str) -> None:
+        low = name.lower()
+        confirmed_low.add(low)
+        key = by_lower.get(low)
+        if key is None:
+            key = name
+            by_lower[low] = key
+            apps[key] = {"pids": [], "sockets": []}
+        apps[key]["pids"].append(pid)  # type: ignore[union-attr]
+        for s in sock_map.get(pid, ()):
+            if s not in apps[key]["sockets"]:  # type: ignore[operator]
+                apps[key]["sockets"].append(s)  # type: ignore[union-attr]
+
+    for pid in sorted(sock_map):
+        name = _resolve_proc_app_name(pid)
+        if name and not _is_immutable_app(name):
+            _add_app(pid, name)
+
+    try:
+        proc_entries = [p for p in Path("/proc").iterdir() if p.name.isdigit()]
+    except OSError:
+        proc_entries = []
+
+    for proc_dir in sorted(proc_entries, key=lambda p: int(p.name)):
+        pid = int(proc_dir.name)
+        if pid in sock_map:
+            continue
+        try:
+            if proc_dir.stat().st_uid != my_uid:
+                continue
+        except OSError:
+            continue
+        name = _resolve_proc_app_name(pid)
+        if not name or _is_immutable_app(name):
+            continue
+        if name.lower() in confirmed_low:
+            continue
+        fd_dir = proc_dir / "fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                tgt = os.readlink(fd_dir / fd)
+            except OSError:
+                continue
+            if "/dev/dri/renderD" in tgt or "/dev/dri/card" in tgt:
+                _add_app(pid, name)
+                break
+
+    return dict(sorted(apps.items(), key=lambda kv: (0 if kv[1]["sockets"] else 1, kv[0].lower())))
+
+
+def send_to_pid_sockets(pids: list[int], cmd: str) -> int:
+    sock_map = _read_mangohud_pid_sockets()
+    payload = cmd.encode("utf-8")
+    sent = 0
+    seen: set[str] = set()
+    for pid in pids:
+        for abstract in sock_map.get(pid, ()):
+            if abstract in seen:
+                continue
+            seen.add(abstract)
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.15)
+                    s.connect("\x00" + abstract)
+                    s.sendall(payload)
+                    sent += 1
+            except OSError:
+                pass
+    return sent
+
+
+def set_app_enabled(
+    app_name: str,
+    enabled: bool,
+    deny_path: Path = DENY_LIST_PATH,
+    conf_path: Path = CONF_PATH,
+) -> bool:
+    target = app_name.strip()
+    if not target:
+        return enabled
+    denied = load_denied_apps(deny_path)
+    low = target.lower()
+    if enabled:
+        denied = [a for a in denied if a.lower() != low]
+    elif all(a.lower() != low for a in denied):
+        denied.append(target)
+    save_denied_apps(denied, deny_path, conf_path)
+
+    running = discover_running_gpu_apps()
+    for name, info in running.items():
+        if name.lower() == low:
+            send_to_pid_sockets(info["pids"], ":no_display=0;" if enabled else ":no_display=1;")  # type: ignore[arg-type]
+    return enabled
+
+
+class MangoHudTray:
+    def __init__(self) -> None:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("AppIndicator3", "0.1")
+        from gi.repository import AppIndicator3, Gio, GLib, Gtk
+
+        self.Gtk = Gtk
+        self.GLib = GLib
+        self.AppIndicator3 = AppIndicator3
+        self._syncing = False
+
+        enabled = is_hud_enabled()
+        self.indicator = AppIndicator3.Indicator.new(
+            "mbp16-mangohud-tray",
+            ICON_ON if enabled else ICON_OFF,
+            AppIndicator3.IndicatorCategory.APPLICATION_STATUS,
+        )
+        self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
+        self.indicator.set_title("MangoHud Control")
+
+        self.menu = Gtk.Menu()
+
+        self.toggle_item = Gtk.CheckMenuItem(label="MangoHud in Games")
+        self.toggle_item.set_active(enabled)
+        self.toggle_item.connect("toggled", self._on_toggle)
+        self.menu.append(self.toggle_item)
+
+        self.apps_parent = Gtk.MenuItem(label="Applications")
+        self.apps_submenu = Gtk.Menu()
+        self._apps_snapshot: object = None
+        self.apps_parent.set_submenu(self.apps_submenu)
+        self.menu.append(self.apps_parent)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        pos_parent = Gtk.MenuItem(label="HUD Position")
+        pos_submenu = Gtk.Menu()
+        self.pos_items: dict[str, Gtk.RadioMenuItem] = {}
+        cur_pos = get_hud_position()
+        group_item = None
+        for key, label in POSITIONS:
+            item = Gtk.RadioMenuItem.new_with_label_from_widget(group_item, label)
+            if group_item is None:
+                group_item = item
+            if key == cur_pos:
+                item.set_active(True)
+            item.connect("toggled", self._on_position_toggled, key)
+            self.pos_items[key] = item
+            pos_submenu.append(item)
+        pos_parent.set_submenu(pos_submenu)
+        self.menu.append(pos_parent)
+
+        cur_size = get_hud_font_size()
+        self.size_parent = Gtk.MenuItem(label=f"HUD Size ({cur_size} pt)")
+        size_submenu = Gtk.Menu()
+
+        up_item = Gtk.MenuItem(label="Larger (+2 pt)   Ctrl+Alt+=")
+        up_item.connect("activate", lambda *_: (step_hud_font_size(FONT_STEP), self._sync_from_disk()))
+        size_submenu.append(up_item)
+
+        down_item = Gtk.MenuItem(label="Smaller (−2 pt)   Ctrl+Alt+-")
+        down_item.connect("activate", lambda *_: (step_hud_font_size(-FONT_STEP), self._sync_from_disk()))
+        size_submenu.append(down_item)
+
+        size_submenu.append(Gtk.SeparatorMenuItem())
+
+        self.size_items: dict[int, Gtk.CheckMenuItem] = {}
+        for pt, label in SIZE_PRESETS:
+            item = Gtk.CheckMenuItem(label=label)
+            item.set_draw_as_radio(True)
+            item.set_active(pt == cur_size)
+            item.connect("toggled", self._on_size_preset_toggled, pt)
+            self.size_items[pt] = item
+            size_submenu.append(item)
+
+        size_submenu.append(Gtk.SeparatorMenuItem())
+
+        self.compact_item = Gtk.CheckMenuItem(label="Compact Layout (hud_compact)")
+        self.compact_item.set_active(is_hud_compact())
+        self.compact_item.connect("toggled", self._on_compact_toggled)
+        size_submenu.append(self.compact_item)
+
+        self.size_parent.set_submenu(size_submenu)
+        self.menu.append(self.size_parent)
+
+        reload_item = Gtk.MenuItem(label="Reload Running HUDs")
+        reload_item.connect("activate", self._on_reload_huds)
+        self.menu.append(reload_item)
+
+        cc_item = Gtk.MenuItem(label="Open MacBook Control Center")
+        cc_item.connect("activate", self._on_open_control_center)
+        self.menu.append(cc_item)
+
+        conf_item = Gtk.MenuItem(label="Open MangoHud.conf")
+        conf_item.connect("activate", self._on_open_conf)
+        self.menu.append(conf_item)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        quit_item = Gtk.MenuItem(label="Quit")
+        quit_item.connect("activate", lambda *_: Gtk.main_quit())
+        self.menu.append(quit_item)
+
+        self.menu.show_all()
+        self.indicator.set_menu(self.menu)
+
+        # Keep tray synced if MangoHud.conf or apps_deny.list changes externally or via CLI
+        CONF_PATH.parent.mkdir(parents=True, exist_ok=True)
+        gfile = Gio.File.new_for_path(str(CONF_PATH))
+        self._monitor = gfile.monitor_file(Gio.FileMonitorFlags.NONE, None)
+        self._monitor.connect("changed", self._on_file_changed)
+        dfile = Gio.File.new_for_path(str(DENY_LIST_PATH))
+        self._deny_monitor = dfile.monitor_file(Gio.FileMonitorFlags.NONE, None)
+        self._deny_monitor.connect("changed", self._on_file_changed)
+
+        self._poll_inflight = False
+        self._rebuild_apps_menu(force=True)
+        GLib.timeout_add_seconds(15, self._on_poll_apps)
+
+        try:
+            from gi.repository import GLibUnix
+
+            GLibUnix.signal_add_full(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_quit_signal)
+            GLibUnix.signal_add_full(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_quit_signal)
+        except Exception:
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_quit_signal)
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_quit_signal)
+
+    def _on_quit_signal(self, *_args: object) -> bool:
+        self.Gtk.main_quit()
+        return False
+
+    def _on_poll_apps(self) -> bool:
+        if not self._poll_inflight:
+            self._poll_inflight = True
+
+            def _worker() -> None:
+                try:
+                    running = discover_running_gpu_apps()
+                except Exception:
+                    running = None
+                self.GLib.idle_add(self._finish_poll_apps, running)
+
+            threading.Thread(target=_worker, daemon=True).start()
+        return True
+
+    def _finish_poll_apps(self, running: dict[str, dict[str, object]] | None) -> bool:
+        try:
+            if running is not None:
+                self._rebuild_apps_menu(force=False, running=running)
+        finally:
+            self._poll_inflight = False
+        return False
+
+    def _rebuild_apps_menu(
+        self,
+        force: bool = False,
+        running: dict[str, dict[str, object]] | None = None,
+    ) -> None:
+        Gtk = self.Gtk
+        if running is None:
+            running = discover_running_gpu_apps()
+        denied = load_denied_apps()
+        denied_low = {a.lower() for a in denied}
+        snap = (
+            tuple((k.lower(), bool(v["sockets"])) for k, v in running.items()),
+            tuple(a.lower() for a in denied),
+        )
+        if not force and snap == self._apps_snapshot:
+            return
+        self._apps_snapshot = snap
+
+        was_syncing = self._syncing
+        self._syncing = True
+        try:
+            for child in list(self.apps_submenu.get_children()):
+                self.apps_submenu.remove(child)
+
+            if running:
+                hdr_run = Gtk.MenuItem(label="Running Graphical Apps")
+                hdr_run.set_sensitive(False)
+                self.apps_submenu.append(hdr_run)
+                for name, info in running.items():
+                    label = f"{name}  (HUD live)" if info["sockets"] else name
+                    chk = Gtk.CheckMenuItem(label=label)
+                    chk.set_active(name.lower() not in denied_low)
+                    chk.connect("toggled", self._on_app_toggled, name)
+                    self.apps_submenu.append(chk)
+                self.apps_submenu.append(Gtk.SeparatorMenuItem())
+
+            run_low = {k.lower() for k in running}
+            other_denied = [a for a in denied if a.lower() not in run_low]
+            if other_denied:
+                hdr_off = Gtk.MenuItem(label="Disabled Apps (click to enable)")
+                hdr_off.set_sensitive(False)
+                self.apps_submenu.append(hdr_off)
+                for name in other_denied:
+                    chk = Gtk.CheckMenuItem(label=name)
+                    chk.set_active(False)
+                    chk.connect("toggled", self._on_app_toggled, name)
+                    self.apps_submenu.append(chk)
+                self.apps_submenu.append(Gtk.SeparatorMenuItem())
+
+            manage_item = Gtk.MenuItem(label="Manage / Add App...")
+            manage_item.connect("activate", self._on_open_app_manager)
+            self.apps_submenu.append(manage_item)
+            self.apps_submenu.show_all()
+        finally:
+            self._syncing = was_syncing
+
+    def _on_app_toggled(self, item: object, app_name: str) -> None:
+        if self._syncing:
+            return
+        set_app_enabled(app_name, bool(item.get_active()))
+        self._rebuild_apps_menu(force=True)
+
+    def _on_open_app_manager(self, *_args: object) -> None:
+        Gtk = self.Gtk
+        dlg = Gtk.Dialog(title="MangoHud App Rules")
+        dlg.set_default_size(380, 460)
+        dlg.set_border_width(10)
+        dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+
+        box = dlg.get_content_area()
+        box.set_spacing(8)
+
+        hint = Gtk.Label(
+            label="Checked apps show MangoHud (OpenGL & Vulkan).\nUnchecked apps skip MangoHud without waking dGPU."
+        )
+        hint.set_xalign(0.0)
+        box.pack_start(hint, False, False, 0)
+
+        entry_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("Process / exe name (e.g. cs2, Overwatch.exe)")
+        entry_row.pack_start(entry, True, True, 0)
+
+        btn_disable = Gtk.Button(label="Disable App")
+        btn_enable = Gtk.Button(label="Allow App")
+        entry_row.pack_start(btn_disable, False, False, 0)
+        entry_row.pack_start(btn_enable, False, False, 0)
+        box.pack_start(entry_row, False, False, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        listbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        scroll.add(listbox)
+        box.pack_start(scroll, True, True, 0)
+
+        def populate() -> None:
+            for w in list(listbox.get_children()):
+                listbox.remove(w)
+            running = discover_running_gpu_apps()
+            denied = load_denied_apps()
+            denied_low = {a.lower() for a in denied}
+
+            ordered: list[tuple[str, bool, bool]] = []
+            seen: set[str] = set()
+            for name, info in running.items():
+                seen.add(name.lower())
+                ordered.append((name, name.lower() not in denied_low, bool(info["sockets"])))
+            for name in denied:
+                if name.lower() not in seen:
+                    seen.add(name.lower())
+                    ordered.append((name, False, False))
+
+            for name, active, live_sock in ordered:
+                label = f"{name}   (running, HUD active)" if live_sock else name
+                chk = Gtk.CheckButton(label=label)
+                chk.set_active(active)
+
+                def _cb(btn: object, target: str = name) -> None:
+                    set_app_enabled(target, bool(btn.get_active()))
+                    self._rebuild_apps_menu(force=True)
+
+                chk.connect("toggled", _cb)
+                listbox.pack_start(chk, False, False, 0)
+            listbox.show_all()
+
+        def _add_rule(allow: bool) -> None:
+            txt = entry.get_text().strip()
+            if not txt:
+                return
+            set_app_enabled(txt, allow)
+            entry.set_text("")
+            populate()
+            self._rebuild_apps_menu(force=True)
+
+        btn_disable.connect("clicked", lambda *_: _add_rule(False))
+        btn_enable.connect("clicked", lambda *_: _add_rule(True))
+        populate()
+        dlg.show_all()
+        dlg.run()
+        dlg.destroy()
+
+    def _sync_from_disk(self) -> None:
+        self._syncing = True
+        try:
+            enabled = is_hud_enabled()
+            self.toggle_item.set_active(enabled)
+            self.indicator.set_icon_full(
+                ICON_ON if enabled else ICON_OFF,
+                "MangoHud Enabled" if enabled else "MangoHud Hidden",
+            )
+            cur_pos = get_hud_position()
+            if cur_pos in self.pos_items:
+                self.pos_items[cur_pos].set_active(True)
+            cur_size = get_hud_font_size()
+            self.size_parent.set_label(f"HUD Size ({cur_size} pt)")
+            for pt, item in self.size_items.items():
+                item.set_active(pt == cur_size)
+            self.compact_item.set_active(is_hud_compact())
+        finally:
+            self._syncing = False
+
+    def _on_file_changed(self, *_args: object) -> None:
+        self.GLib.idle_add(lambda: (self._sync_from_disk(), self._rebuild_apps_menu(force=True), False)[2])
+
+    def _on_toggle(self, item: object) -> None:
+        if self._syncing:
+            return
+        enabled = bool(item.get_active())
+        set_hud_enabled(enabled)
+        self.indicator.set_icon_full(
+            ICON_ON if enabled else ICON_OFF,
+            "MangoHud Enabled" if enabled else "MangoHud Hidden",
+        )
+
+    def _on_position_toggled(self, item: object, pos: str) -> None:
+        if self._syncing or not item.get_active():
+            return
+        set_hud_position(pos)
+
+    def _on_size_preset_toggled(self, item: object, size: int) -> None:
+        if self._syncing:
+            return
+        if not item.get_active():
+            if get_hud_font_size() == size:
+                self._syncing = True
+                try:
+                    item.set_active(True)
+                finally:
+                    self._syncing = False
+            return
+        set_hud_font_size(size)
+        self._sync_from_disk()
+
+    def _on_compact_toggled(self, item: object) -> None:
+        if self._syncing:
+            return
+        set_hud_compact(bool(item.get_active()))
+
+    def _on_reload_huds(self, *_args: object) -> None:
+        if CONF_PATH.exists():
+            os.utime(CONF_PATH, None)
+        broadcast_mangohud_sockets(":reload_cfg;")
+
+    def _on_open_control_center(self, *_args: object) -> None:
+        if CONTROL_CENTER_BIN.exists():
+            subprocess.Popen(
+                [str(CONTROL_CENTER_BIN)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+    def _on_open_conf(self, *_args: object) -> None:
+        subprocess.Popen(
+            ["xdg-open", str(CONF_PATH)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    def run(self) -> int:
+        self.Gtk.main()
+        return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="MangoHud GNOME tray toggle")
+    parser.add_argument("--status", action="store_true", help="Print current MangoHud state and exit")
+    parser.add_argument("--set", choices=["on", "off"], help="Enable or disable MangoHud display in games")
+    parser.add_argument("--toggle", action="store_true", help="Toggle MangoHud display state")
+    parser.add_argument("--size", type=int, help=f"Set MangoHud font_size ({MIN_FONT_SIZE}-{MAX_FONT_SIZE})")
+    parser.add_argument("--size-up", action="store_true", help=f"Increase MangoHud font_size by {FONT_STEP}")
+    parser.add_argument("--size-down", action="store_true", help=f"Decrease MangoHud font_size by {FONT_STEP}")
+    parser.add_argument("--compact", choices=["on", "off"], help="Enable or disable hud_compact layout")
+    parser.add_argument("--apps", action="store_true", help="List running GPU apps and disabled app rules")
+    parser.add_argument("--allow", metavar="APP", help="Enable MangoHud for APP (live + persistent)")
+    parser.add_argument("--deny", metavar="APP", help="Disable MangoHud for APP (live + persistent)")
+    args = parser.parse_args(argv)
+
+    if args.allow is not None:
+        set_app_enabled(args.allow, True)
+        print(f"app={args.allow} enabled=on")
+        return 0
+    if args.deny is not None:
+        set_app_enabled(args.deny, False)
+        print(f"app={args.deny} enabled=off")
+        return 0
+    if args.apps:
+        running = discover_running_gpu_apps()
+        denied = load_denied_apps()
+        denied_low = {a.lower() for a in denied}
+        print("Running GPU/Graphical Apps:")
+        if not running:
+            print("  (none)")
+        for name, info in running.items():
+            state = "disabled" if name.lower() in denied_low else "enabled"
+            live = "yes" if info["sockets"] else "no"
+            print(f"  {name}: state={state}, live_socket={live}, pids={info['pids']}")
+        print(f"Disabled Apps ({len(denied)}): {', '.join(denied)}")
+        return 0
+    if args.set is not None:
+        state = set_hud_enabled(args.set == "on")
+        print(f"mangohud={'on' if state else 'off'}")
+        return 0
+    if args.toggle:
+        state = set_hud_enabled(not is_hud_enabled())
+        print(f"mangohud={'on' if state else 'off'}")
+        return 0
+    if args.size is not None:
+        new_sz = set_hud_font_size(args.size)
+        print(f"font_size={new_sz}")
+        return 0
+    if args.size_up:
+        new_sz = step_hud_font_size(FONT_STEP)
+        print(f"font_size={new_sz}")
+        return 0
+    if args.size_down:
+        new_sz = step_hud_font_size(-FONT_STEP)
+        print(f"font_size={new_sz}")
+        return 0
+    if args.compact is not None:
+        cmp_state = set_hud_compact(args.compact == "on")
+        print(f"hud_compact={'on' if cmp_state else 'off'}")
+        return 0
+    if args.status:
+        print(
+            f"mangohud={'on' if is_hud_enabled() else 'off'} "
+            f"position={get_hud_position()} "
+            f"font_size={get_hud_font_size()} "
+            f"compact={'on' if is_hud_compact() else 'off'}"
+        )
+        return 0
+
+    return MangoHudTray().run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Switch AMD Radeon Pro 5300M power profile and PCIe ASPM policy for GameMode."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PCI_DIR = Path("/sys/bus/pci/devices/0000:03:00.0")
+DPM_PATH = PCI_DIR / "power_dpm_force_performance_level"
+MODE_PATH = PCI_DIR / "pp_power_profile_mode"
+STATUS_PATH = PCI_DIR / "power" / "runtime_status"
+ASPM_PATH = Path("/sys/module/pcie_aspm/parameters/policy")
+
+
+def find_render_node() -> Path | None:
+    drm = PCI_DIR / "drm"
+    if not drm.is_dir():
+        return None
+    for entry in sorted(drm.iterdir()):
+        if entry.name.startswith("renderD"):
+            cand = Path("/dev/dri") / entry.name
+            if cand.exists():
+                return cand
+    return None
+
+
+def wake_gpu() -> int | None:
+    node = find_render_node()
+    if node is None:
+        return None
+    try:
+        fd = os.open(str(node), os.O_RDWR)
+    except OSError:
+        return None
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        try:
+            if STATUS_PATH.read_text(encoding="utf-8").strip() in ("active", ""):
+                break
+        except OSError:
+            break
+        time.sleep(0.05)
+    return fd
+
+
+def switch_scx(mode: str) -> None:
+    scxctl = shutil.which("scxctl")
+    if not scxctl:
+        return
+    try:
+        if mode == "gaming":
+            subprocess.run(
+                [scxctl, "switch", "-s", "lavd", "-m", "gaming"],
+                check=False,
+                timeout=5.0,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        elif mode == "powersave":
+            subprocess.run(
+                [scxctl, "switch", "-s", "lavd", "-m", "powersave"],
+                check=False,
+                timeout=5.0,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        elif mode == "restore":
+            subprocess.run(
+                [scxctl, "restore"],
+                check=False,
+                timeout=5.0,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    except Exception:
+        pass
+
+
+def set_pcie_aspm(policy: str) -> None:
+    try:
+        if ASPM_PATH.exists():
+            ASPM_PATH.write_text(f"{policy}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def main() -> int:
+    action = sys.argv[1].strip().lower() if len(sys.argv) > 1 else "on"
+    fd: int | None = None
+    try:
+        if DPM_PATH.exists() and MODE_PATH.exists():
+            if action in ("on", "3d", "gaming"):
+                fd = wake_gpu()
+                DPM_PATH.write_text("manual\n", encoding="utf-8")
+                MODE_PATH.write_text("1\n", encoding="utf-8")
+            elif action in ("powersave", "quiet"):
+                fd = wake_gpu()
+                DPM_PATH.write_text("manual\n", encoding="utf-8")
+                MODE_PATH.write_text("2\n", encoding="utf-8")
+            elif action in ("off", "auto"):
+                fd = wake_gpu()
+                DPM_PATH.write_text("manual\n", encoding="utf-8")
+                MODE_PATH.write_text("0\n", encoding="utf-8")
+                DPM_PATH.write_text("auto\n", encoding="utf-8")
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if action in ("on", "3d", "gaming"):
+        set_pcie_aspm("default")
+    elif action in ("off", "auto", "powersave", "quiet"):
+        set_pcie_aspm("powersave")
+
+    # scx_lavd stays in its default Auto mode: the Gaming mode measured no gain
+    # (1% low 25.2 vs 25.9, CPU -4%), and each switch stops the scheduler ~3.5 s.
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

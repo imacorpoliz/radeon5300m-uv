@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONF="/etc/mbp16-lid-mode.conf"
+SERVICE="mbp16-lid-quiet.service"
+
+read_mode() {
+  if [[ -r "$CONF" ]]; then
+    awk -F= '/^[[:space:]]*MODE=/{gsub(/[[:space:]"\047]/, "", $2); print tolower($2); exit}' "$CONF"
+  else
+    echo "quiet"
+  fi
+}
+
+show_status() {
+  local mode lid active inhib no_turbo max_perf pl1_uw
+  mode="$(read_mode)"
+  lid="$(cat /proc/acpi/button/lid/LID0/state 2>/dev/null || echo 'unknown')"
+  active="$(systemctl is-active "$SERVICE" 2>/dev/null || echo 'inactive')"
+  inhib="$(systemd-inhibit --list --no-legend 2>/dev/null | grep -c 'mbp16-lid-quiet' || true)"
+  no_turbo="$(cat /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null || echo '?')"
+  max_perf="$(cat /sys/devices/system/cpu/intel_pstate/max_perf_pct 2>/dev/null || echo '?')"
+  pl1_uw="$(cat /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw 2>/dev/null || echo 0)"
+  printf 'MODE=%s\nSERVICE=%s\nLID=%s\nINHIBITOR_ACTIVE=%s\nCPU_NO_TURBO=%s MAX_PERF_PCT=%s%% RAPL_PL1=%dW\n' \
+    "$mode" "$active" ""$(awk '{print $2}' <<< "$lid")"" "$inhib" "$no_turbo" "$max_perf" "$(( pl1_uw / 1000000 ))"
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+  status)
+    show_status
+    ;;
+  quiet|suspend)
+    if [[ $EUID -ne 0 ]]; then
+      exec sudo /usr/local/bin/mbp16-lid-mode "$cmd"
+    fi
+    if [[ ! -f "$CONF" ]]; then
+      cat > "$CONF" <<EOF
+MODE=$cmd
+QUIET_MAX_PERF_PCT=44
+QUIET_PL1_W=15
+QUIET_PL2_W=18
+BATTERY_MAX_TEMP_C=80
+BATTERY_MIN_PCT=15
+EOF
+    elif grep -qE '^[[:space:]]*MODE=' "$CONF"; then
+      sed -i -E "s|^[[:space:]]*MODE=.*|MODE=$cmd|" "$CONF"
+    else
+      printf 'MODE=%s\n' "$cmd" >> "$CONF"
+    fi
+    chmod 0644 "$CONF"
+    if systemctl is-active --quiet "$SERVICE"; then
+      systemctl kill -s HUP "$SERVICE"
+    else
+      systemctl start "$SERVICE"
+    fi
+    show_status
+    ;;
+  *)
+    printf 'Usage: %s [status|quiet|suspend]\n' "$(basename "$0")" >&2
+    exit 1
+    ;;
+esac
