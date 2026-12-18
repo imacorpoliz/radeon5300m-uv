@@ -193,8 +193,8 @@ class TestQuietCpu(unittest.TestCase):
     def test_quiet_is_capped_near_base_clock(self) -> None:
         q = cpu_control.CPU_PRESETS["quiet"][2]
         self.assertEqual((q.pl1_watts, q.pl2_watts), (15, 20))
-        self.assertEqual(q.max_perf_pct, 51)  # 2.3 GHz of 4.5
-        self.assertFalse(q.hwp_dynamic_boost)
+        self.assertEqual(q.max_perf_pct, 70)  # ~3.15 GHz single/burst cap within 15W/20W envelope
+        self.assertTrue(q.hwp_dynamic_boost)
         self.assertTrue(q.turbo_enabled)  # no_turbo=1 confuses t2-zonepowerd
 
 

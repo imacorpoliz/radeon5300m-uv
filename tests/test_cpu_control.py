@@ -13,7 +13,7 @@ class CpuControlTests(unittest.TestCase):
         self.assertIn("balanced", cpu_control.CPU_PRESETS)
         self.assertNotIn("max_perf", cpu_control.CPU_PRESETS)
         gaming = cpu_control.CPU_PRESETS["gaming"][2]
-        self.assertEqual((gaming.pl1_watts, gaming.pl2_watts), (30, 39))
+        self.assertEqual((gaming.pl1_watts, gaming.pl2_watts), (35, 45))
         battery = cpu_control.CPU_PRESETS["battery"][2]
         self.assertTrue(battery.turbo_enabled)
         self.assertEqual(battery.max_perf_pct, 44)

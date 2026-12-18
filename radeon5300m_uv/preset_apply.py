@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import stat
+import subprocess
 import sys
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -40,21 +41,21 @@ from radeon5300m_uv import (  # noqa: E402
 MASTER_MODES: dict[str, tuple[str, str, str, str, str]] = {
     "quiet": (
         "Quiet",
-        "Quiet GPU (825mV/35W) + Quiet CPU (15W/20W, ~2.3 GHz) + Silent Fans (68°C) + dGPU kept asleep",
+        "Quiet GPU (825mV/35W) + Quiet CPU (15W/20W, ~3.15 GHz) + Silent Fans (68°C) + dGPU kept asleep",
         "quiet",
         "quiet",
         "silent",
     ),
     "balanced": (
         "Balanced",
-        "Balanced GPU (850mV/50W) + Balanced CPU (35W/42W) + Balanced Fans (58°C)",
+        "Balanced GPU (850mV/50W) + Balanced CPU (45W/55W, ~3.96 GHz) + Balanced Fans (58°C)",
         "balanced",
         "balanced",
         "balanced",
     ),
     "gaming": (
         "Gaming",
-        "Gaming GPU (820mV/45W) + Gaming CPU (30W/39W) + Gaming Fans (54°C)",
+        "Gaming GPU (1350MHz/840mV/-50mV/50W, 3D_FULL_SCREEN) + Gaming CPU (35W/45W, ~3.87 GHz) + Gaming Fans (54°C)",
         "gaming",
         "gaming",
         "gaming",
@@ -208,6 +209,27 @@ def apply_gpu_preset(
         os.close(lock_fd)
 
 
+GPU_3DFULLSCREEN_BIN = Path("/usr/local/bin/mbp16-gpu-3dfullscreen")
+PCIE_ASPM_POLICY_PATH = Path("/sys/module/pcie_aspm/parameters/policy")
+
+
+def _apply_gpu_profile_mode(gaming: bool, locked: bool = False) -> str | None:
+    """Switch 5300M power profile (3D_FULL_SCREEN vs auto) and PCIe ASPM policy when running as root."""
+    if os.geteuid() != 0:
+        return None
+    if gaming:
+        if GPU_3DFULLSCREEN_BIN.is_file():
+            subprocess.run([str(GPU_3DFULLSCREEN_BIN), "on"], check=False, timeout=5.0)
+        return "3d_full_screen"
+    if not locked:
+        if GPU_3DFULLSCREEN_BIN.is_file():
+            subprocess.run([str(GPU_3DFULLSCREEN_BIN), "off"], check=False, timeout=5.0)
+        return "auto"
+    if PCIE_ASPM_POLICY_PATH.exists():
+        PCIE_ASPM_POLICY_PATH.write_text("powersave\n", encoding="utf-8")
+    return "powersave"
+
+
 def apply_master_preset(
     name: str,
     stock_bytes: bytes | None,
@@ -216,6 +238,7 @@ def apply_master_preset(
     fan_apply: Callable[[system_control.FanConfig], object] | None = None,
     gpu_apply: Callable[[str, bytes], dict[str, object]] | None = None,
     dgpu_lock_apply: Callable[[bool], object] | None = None,
+    gpu_profile_apply: Callable[[bool, bool], object] | None = None,
 ) -> tuple[dict[str, object], bool]:
     """Apply CPU, fans, GPU table, then the dGPU lock. Returns (summary, all_ok).
 
@@ -229,6 +252,7 @@ def apply_master_preset(
     do_fan = fan_apply or system_apply_helper.apply_fan_config
     do_gpu = gpu_apply or apply_gpu_preset
     do_lock = dgpu_lock_apply or dgpu_lock.apply
+    do_gpu_profile = gpu_profile_apply or _apply_gpu_profile_mode
 
     summary: dict[str, object] = {"preset": name}
     ok = True
@@ -263,6 +287,14 @@ def apply_master_preset(
         summary["dgpu"] = "locked" if locked else "unlocked"
     except Exception as exc:
         summary["dgpu"] = f"error: {exc}"
+        ok = False
+
+    try:
+        prof_res = do_gpu_profile(name == "gaming", locked)
+        if prof_res is not None:
+            summary["gpu_profile"] = prof_res
+    except Exception as exc:
+        summary["gpu_profile"] = f"error: {exc}"
         ok = False
     return summary, ok
 

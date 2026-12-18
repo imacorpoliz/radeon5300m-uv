@@ -179,11 +179,11 @@ class TestPowerPlayTable(unittest.TestCase):
 
     def test_gaming_preset_values(self) -> None:
         cfg = pptable.PRESETS["gaming"].config
-        self.assertEqual(cfg.max_voltage_gfx_mv, 820.0)
-        self.assertEqual(cfg.static_voltage_offset_gfx_mv, -40.0)
-        self.assertEqual(cfg.max_gfx_clock_mhz, 1250)
-        self.assertEqual(cfg.mem_dpm3_clock_mhz, 736)
-        self.assertEqual(cfg.power_limit_w, 45)
+        self.assertEqual(cfg.max_voltage_gfx_mv, 840.0)
+        self.assertEqual(cfg.static_voltage_offset_gfx_mv, -50.0)
+        self.assertEqual(cfg.max_gfx_clock_mhz, 1350)
+        self.assertEqual(cfg.mem_dpm3_clock_mhz, 750)
+        self.assertEqual(cfg.power_limit_w, 50)
         self.assertFalse(cfg.override_avfs_gb)
         self.assertEqual((cfg.avfs_gb_a, cfg.avfs_gb_b, cfg.avfs_gb_c), (0.0, 0.0, 0.0))
         # Without the AVFS override the model-predicted voltage at 1250 MHz may exceed

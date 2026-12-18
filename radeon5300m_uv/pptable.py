@@ -413,14 +413,14 @@ PRESETS: dict[str, Preset] = {
     ),
     "gaming": Preset(
         key="gaming",
-        title="Gaming (45 W / 820 mV)",
-        description="Gaming profile: 820 mV ceiling, -40 mV offset, 736 MHz memory, 45 W. No AVFS override.",
+        title="Gaming (50 W / 840 mV / 1350 MHz)",
+        description="Tuned gaming profile: 1350 MHz core, 750 MHz UCLK slot (736 MHz active), 840 mV cap, -50 mV offset, 50 W. No AVFS override.",
         config=TuningConfig(
-            max_voltage_gfx_mv=820.0,
-            static_voltage_offset_gfx_mv=-40.0,
-            max_gfx_clock_mhz=1250,
-            mem_dpm3_clock_mhz=736,
-            power_limit_w=45,
+            max_voltage_gfx_mv=840.0,
+            static_voltage_offset_gfx_mv=-50.0,
+            max_gfx_clock_mhz=1350,
+            mem_dpm3_clock_mhz=750,
+            power_limit_w=50,
         ),
     ),
 }

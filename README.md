@@ -48,9 +48,9 @@ For the GPU, this acts as a Linux counterpart to MorePowerTool **without Windows
 - **One-Click Master Presets (GPU + CPU + T2 Fans + dGPU Lock — Direct Apply from GUI & Tray):**
   > ⚠️ **Preset Warning:** The power, voltage, and fan presets below are tuned specifically for a **VRM-modded MacBook Pro 16" with Honeywell PTM7950 on CPU & GPU** and are **not guaranteed** on other machines.
   - Clicking `Quiet`, `Balanced`, `Gaming`, or `Battery` in the GUI sidebar (or tray menu) loads and **applies all subsystems together** in one `pkexec` run, with an explicit Stress Test reminder banner/toast whenever the GPU table is updated.
-  - **`Quiet`**: Quiet GPU (`825 mV`, `-50 mV`, `1150/736 MHz`, `35 W`) + Quiet CPU (`15W/20W`, `~2.3 GHz`) + Silent Fans (`68 °C`) + dGPU kept asleep in `D3cold` via udev/ACL lock (`dgpu_lock.py`).
-  - **`Balanced`**: Balanced GPU (`850 mV`, `-40 mV`, `1250/736 MHz`, `50 W`) + Balanced CPU (`35W/42W`) + Balanced Fans (`58 °C`).
-  - **`Gaming`**: Gaming GPU (`820 mV`, `-40 mV`, `1250/736 MHz`, `45 W`, no AVFS override) + Gaming CPU (`30W/39W`) + Gaming Fans (`54 °C`).
+  - **`Quiet`**: Quiet GPU (`825 mV`, `-50 mV`, `1150/736 MHz`, `35 W`) + Quiet CPU (`15W/20W`, `~3.15 GHz`, HWP Dynamic Boost) + Silent Fans (`68 °C`) + dGPU kept asleep in `D3cold` via udev/ACL lock (`dgpu_lock.py`).
+  - **`Balanced`**: Balanced GPU (`850 mV`, `-40 mV`, `1250/736 MHz`, `50 W`) + Balanced CPU (`45W/55W`, `88% ~3.96 GHz` V/F-clip, EPP `performance`) + Balanced Fans (`58 °C`).
+  - **`Gaming`**: Gaming GPU (`840 mV`, `-50 mV`, `1350 MHz` core / `750 MHz` UCLK slot `[736 MHz active]`, `50 W`, no AVFS override, auto `3D_FULL_SCREEN` + PCIe ASPM `default`) + Gaming CPU (`35W/45W`, `86% ~3.87 GHz` V/F-clip, EPP `performance`) + Gaming Fans (`54 °C`).
   - **`Battery`**: Quiet GPU + Battery CPU (`18W/25W`, `~2.0 GHz`) + Silent Fans (`68 °C`) + dGPU kept asleep.
   - Automatic AC/battery switching (`power_auto.py`) and optional passwordless tray preset switching (`preset_install.py` via `polkit` + root-owned `/usr/local/lib/radeon5300m-uv`).
 - **CPU Control (Intel Core i7-9750H):**
@@ -63,14 +63,14 @@ For the GPU, this acts as a Linux counterpart to MorePowerTool **without Windows
 
 ---
 
-## `Balanced` vs `Gaming`: Why `Balanced` Has Higher Power Limits
+## `Balanced` vs `Gaming`: Why `Balanced` Has Higher CPU Power Limits
 
-It looks counter-intuitive at first glance that `Balanced` allows **50 W GPU / 35–42 W CPU** while `Gaming` uses **45 W GPU / 30–39 W CPU**, but it is deliberate for MacBook Pro 16" (2019) hardware:
+It looks counter-intuitive at first glance that `Balanced` allows **45 W / 55 W CPU** while `Gaming` caps CPU at **35 W / 45 W**, even though both allow **50 W** on the GPU — this is deliberate for MacBook Pro 16" (2019) hardware:
 
-- **`Balanced` (`50 W` GPU @ `850 mV`, `35 W / 42 W` CPU, `58 °C` fans):**  
-  Built for everyday desktop and **single-chip burst workloads** (compiling, browsing, short GPU compute or video exports) where CPU and GPU rarely stay at 100% **at the same time**. Higher individual caps give maximum responsiveness when one chip works alone.
-- **`Gaming` (`45 W` GPU @ `820 mV`, `30 W / 39 W` CPU, `54 °C` fans):**  
-  Built for **sustained simultaneous CPU + dGPU load**, where both chips dump heat into the MacBook Pro 16"'s **single shared heatpipe** and compete inside the Apple T2 SMC power-zone budget (`PZ0E` / `PSTR`). Trimming ~5 W off each chip, tightening GPU voltage to `820 mV`, and ramping fans earlier at `54 °C` prevents shared-heatsink saturation and T2 SMC `plimit` throttling (which otherwise slams the CPU down to `800 MHz`), producing steadier clocks and higher 1% low FPS in long sessions.
+- **`Balanced` (`50 W` GPU @ `850 mV`, `45 W / 55 W` CPU @ `88% ~3.96 GHz` V/F-clip, `58 °C` fans):**  
+  Built for everyday desktop and **single-chip burst workloads** (compiling, browsing, short GPU compute or video exports) where CPU and GPU rarely stay at 100% **at the same time**. Granting Intel's full `45 W / 55 W` TDP while clipping the inefficient `4.0–4.5 GHz` V/F tail gives maximum sustained all-core throughput when one chip works alone.
+- **`Gaming` (`50 W` GPU @ `840 mV / -50 mV / 1350 MHz` + `3D_FULL_SCREEN`, `35 W / 45 W` CPU @ `86% ~3.87 GHz` V/F-clip, `54 °C` fans):**  
+  Built for **sustained simultaneous CPU + dGPU load**, where both chips dump heat into the MacBook Pro 16"'s **single shared heatpipe** and compete inside the Apple T2 SMC power-zone budget (`PZ0E` / `PSTR`, `~82 W`). Trimming CPU down to `35 W / 45 W` leaves headroom for the tuned `1350 MHz / -50 mV` GPU alongside it while ramping fans earlier at `54 °C`, preventing shared-heatsink saturation and T2 SMC `plimit` throttling (which otherwise slams the CPU down to `800 MHz`), producing steadier clocks and higher 1% low FPS in long sessions.
 
 ---
 

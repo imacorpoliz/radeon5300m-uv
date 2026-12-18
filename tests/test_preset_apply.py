@@ -260,6 +260,26 @@ class TestApplyMasterPreset(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(summary["gpu"], "skipped")
 
+    def test_gpu_profile_mode_hook_args(self) -> None:
+        for name, expected in (
+            ("gaming", (True, False)),
+            ("balanced", (False, False)),
+            ("quiet", (False, True)),
+        ):
+            seen: list[tuple[bool, bool]] = []
+            summary, ok = preset_apply.apply_master_preset(
+                name,
+                b"stock",
+                cpu_apply=lambda _c: None,
+                fan_apply=lambda _c: None,
+                gpu_apply=lambda _k, _s: {"gpu": "unchanged"},
+                dgpu_lock_apply=lambda _l: None,
+                gpu_profile_apply=lambda g, l: (seen.append((g, l)), "3d_full_screen" if g else ("powersave" if l else "auto"))[1],
+            )
+            self.assertTrue(ok)
+            self.assertEqual(seen, [expected])
+            self.assertIn("gpu_profile", summary)
+
     def test_unknown_preset_rejected(self) -> None:
         with self.assertRaises(ValueError):
             preset_apply.apply_master_preset("turbo", b"", cpu_apply=lambda _c: None, fan_apply=lambda _c: None)
